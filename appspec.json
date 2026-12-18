@@ -163,6 +163,7 @@
       { "name": "data.table" },
       { "name": "mgcv" },
       { "name": "tibble" },
+      { "name": "zip" },
       { "remotes": "picardis/nestR" }
     ]
   },
