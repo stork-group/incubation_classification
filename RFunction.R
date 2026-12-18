@@ -21,10 +21,9 @@ library(tibble)
 library(move2)
 library(sf)
 library(nestR)
+library(zip)
 
 rFunction <- function(data,
-                      # time_start = "2022-01-01 00:00:00",
-                      # time_end = "2026-09-30 23:59:59",
                       sea_start1 = "03-01",
                       sea_end1 = "05-31",
                       nest_cycle1 = 35,
@@ -87,6 +86,25 @@ rFunction <- function(data,
   acc_cols <- c("acceleration_raw_x", "acceleration_raw_y", "acceleration_raw_z")
   has_acc_cols <- all(acc_cols %in% names(all_data_df))
   has_non_na_acc <- has_acc_cols && any(complete.cases(all_data_df[, acc_cols, drop = FALSE]))
+  
+  ###################################Captures individuals without Acc Data##############
+
+  input_ids <- unique(as.character(move2::mt_track_id(data)))
+
+  acc_cols <- c("acceleration_raw_x", "acceleration_raw_y", "acceleration_raw_z")
+  present_acc_cols <- intersect(acc_cols, names(all_data_df))
+  if (length(present_acc_cols) == 0) {
+    has_acc_by_id <- setNames(rep(FALSE, length(input_ids)), input_ids)
+  } else {
+    has_acc_by_id <- vapply(input_ids, function(id) {
+      rows <- all_data_df[as.character(all_data_df$individual_local_identifier) == id, present_acc_cols, drop = FALSE]
+      nrow(rows) > 0 && any(rowSums(!is.na(as.matrix(rows))) > 0)
+    }, logical(1))
+  }
+
+  no_acc_ids <- names(has_acc_by_id)[!has_acc_by_id]
+
+
 
   if (!has_acc_cols || !has_non_na_acc || nrow(df.acc) == 0) {
     logger.warn("No valid acceleration data found in input object. Returning original data object without running ACC/incubation models.")
@@ -185,6 +203,8 @@ rFunction <- function(data,
 		return(data)
 	}
   }
+  
+  
   ############################# NestR to get nest coordinates
   ############################################################
 
@@ -209,6 +229,10 @@ rFunction <- function(data,
   )
   # Remove NAs
   nest_input <- nest_input[complete.cases(nest_input), ]
+  
+  
+  # Skip nest detection for individuals with no usable ACC bursts
+  nest_input <- nest_input[!(as.character(nest_input$burst) %in% no_acc_ids), ]  
 
   # Reduce database size (1 fix every 20 mins)
   nest_input_reduced <- nest_input %>%
@@ -311,9 +335,6 @@ rFunction <- function(data,
   names(nest_df)[1] <- "individual_local_identifier"
   names(nest_df)[3] <- "long_nest"
   names(nest_df)[4] <- "lat_nest"
-
-  data.table::fwrite(nest_df, appArtifactPath("nest_df.csv"))
-
 
   ############################################################
   ############################################################
@@ -1065,7 +1086,7 @@ rFunction <- function(data,
   df$incubation_detected <- NULL
 
   ## Save as excel file the final full dataframe
-  write_xlsx(df, appArtifactPath("laying_hatching_predictions_daily_.xlsx"))
+  # write_xlsx(df, appArtifactPath("laying_hatching_predictions_daily_.xlsx"))
 
 
   ## Create a summary data frame for each ID x Year combo
@@ -1076,10 +1097,432 @@ rFunction <- function(data,
   summary_df <- dplyr::distinct(summary_df)
 
   ## Save as excel file the final summary dataframe
-  write_xlsx(summary_df, appArtifactPath("laying_hatching_predictions_summary_.xlsx"))
+  # write_xlsx(summary_df, appArtifactPath("laying_hatching_predictions_summary_.xlsx"))
 
 
-  logger.info("Workflow completed successfully. Converting to move2 object and returning.")
+  ##Create Graphs###########################################################################
+
+	## Plot results - GAM  Predictions
+
+	# Ensure date columns are Date objects
+	dfForPlot <- df %>%
+	  dplyr::mutate(
+		date = as.Date(date),
+		predicted_laying = as.Date(predicted_laying),
+		predicted_hatching = as.Date(predicted_hatching)
+	  )
+
+	#Creates a temp folder where these and other results will be stored for future zipping
+	out_dir <- tempdir()
+	
+	# Create output folder
+	graph_out_dir <- file.path(out_dir,"breeding_predictions_plots")
+	dir.create(
+	  graph_out_dir ,
+	  showWarnings = FALSE,
+	  recursive = TRUE
+	)
+
+	# Identify unique device_id x year combinations
+	combos <- dfForPlot %>%
+	  dplyr::distinct(device_id, year)
+
+	for (i in seq_len(nrow(combos))) {
+	  
+	  id_i <- combos$device_id[i]
+	  year_i <- combos$year[i]
+	  
+	  # Extract data for this bird-year
+	  dat <- dfForPlot %>%
+		dplyr::filter(
+		  device_id == id_i,
+		  year == year_i,
+		  !is.na(date)
+		) %>%
+		dplyr::arrange(date)
+	  
+	  # Skip combinations with no valid dates
+	  if (nrow(dat) == 0) {
+		message(
+		  "Skipping device ", id_i,
+		  ", year ", year_i, ": no valid dates."
+		)
+		next
+	  }
+	  
+	 
+	  # --------------------------------------------------
+	  # Extract predicted dates independently
+	  # --------------------------------------------------
+	  
+	  laying_dates <- unique(na.omit(dat$predicted_laying))
+	  hatching_dates <- unique(na.omit(dat$predicted_hatching))
+	  
+	  laying_date <- if (length(laying_dates) > 0) {
+		laying_dates[1]
+	  } else {
+		as.Date(NA)
+	  }
+	  
+	  hatching_date <- if (length(hatching_dates) > 0) {
+		hatching_dates[1]
+	  } else {
+		as.Date(NA)
+	  }
+	  
+	  # --------------------------------------------------
+	  # Prepare model data
+	  # --------------------------------------------------
+	  
+	  first_date <- min(dat$date)
+	  
+	  dat <- dat %>%
+		dplyr::mutate(
+		  date_num = as.numeric(date - first_date)
+		) %>%
+		dplyr::filter(
+		  !is.na(prob_inc_rf),
+		  !is.na(score)
+		) %>%
+		dplyr::mutate(
+		  # Normalise confidence scores within each bird-year
+		  model_weight = score / mean(score)
+		)
+	  
+	  # Skip combinations with insufficient data
+	  if (
+		nrow(dat) < 6 ||
+		length(unique(dat$date_num)) < 2 ||
+		length(unique(dat$prob_inc_rf)) < 2
+	  ) {
+		message(
+		  "Skipping device ", id_i,
+		  ", year ", year_i,
+		  ": insufficient data or only one response class."
+		)
+		next
+	  }
+	  
+	  # --------------------------------------------------
+	  # Fit confidence-weighted binomial GAM
+	  # --------------------------------------------------
+	  
+	  mod <- mgcv::gam(
+		prob_inc_rf ~ s(date_num, k = 6, bs = "cs"),
+		family = binomial,
+		data = dat,
+		weights = model_weight,
+		method = "REML"
+	  )
+	  
+	  # --------------------------------------------------
+	  # Predict probabilities and 95% confidence intervals
+	  # --------------------------------------------------
+	  
+	  prediction_grid <- tibble::tibble(
+		date_num = seq(
+		  min(dat$date_num),
+		  max(dat$date_num),
+		  by = 0.1
+		)
+	  )
+	  
+	  pred <- stats::predict(
+		mod,
+		newdata = prediction_grid,
+		type = "link",
+		se.fit = TRUE
+	  )
+	  
+	  prediction_grid <- prediction_grid %>%
+		dplyr::mutate(
+		  prob = stats::plogis(as.numeric(pred$fit)),
+		  lower = stats::plogis(
+			as.numeric(pred$fit) -
+			  1.96 * as.numeric(pred$se.fit)
+		  ),
+		  upper = stats::plogis(
+			as.numeric(pred$fit) +
+			  1.96 * as.numeric(pred$se.fit)
+		  ),
+		  date = as.Date(
+			as.numeric(first_date) + date_num,
+			origin = "1970-01-01"
+		  )
+		)
+	  
+	  # --------------------------------------------------
+	  # Laying logic: omit if GAM starts above laying threshold
+	  # --------------------------------------------------
+	  
+	  starts_above_threshold <- prediction_grid$prob[1] > laying_threshold
+	  
+	  if (starts_above_threshold) {
+		
+		laying_date <- as.Date(NA)
+		
+		message(
+		  "Device ", id_i, ", year ", year_i,
+		  ": GAM starts above laying threshold; predicted laying date omitted. ",
+		  "Predicted hatching date retained independently."
+		)
+	  }
+	  
+	  # --------------------------------------------------
+	  # Hatching logic
+	  #
+	  # Hatching remains independent of laying:
+	  # it is the last downward crossing of hatching threshold,
+	  # where the previous date's probability is > hatching threshold
+	  # and the current date's probability is < hatching threshold.
+	  #
+	  # The predicted hatching date is taken from df,
+	  # where it was calculated using the daily prediction grid.
+	  # --------------------------------------------------
+	  
+	  # --------------------------------------------------
+	  # Highlight predicted laying to 35 dates later
+	  # --------------------------------------------------
+	  
+	  laying_rect <- if (!is.na(laying_date)) {
+		data.frame(
+		  xmin = laying_date,
+		  xmax = laying_date + 35,
+		  ymin = -Inf,
+		  ymax = Inf
+		)
+	  } else {
+		NULL
+	  }
+	  
+	  # --------------------------------------------------
+	  # Restrict confidence ribbon to first-last probability > 0.01
+	  # --------------------------------------------------
+	  
+	  positive_idx <- which(prediction_grid$prob > 0.01)
+	  
+	  if (length(positive_idx) > 0) {
+		ribbon_data <- prediction_grid[
+		  seq(min(positive_idx), max(positive_idx)),
+		]
+	  } else {
+		ribbon_data <- prediction_grid[0, ]
+	  }
+	  
+	  # --------------------------------------------------
+	  # Extract breeding type
+	  # --------------------------------------------------
+	  
+	  breeding_type_values <- unique(
+		na.omit(as.character(dat$breeding_type))
+	  )
+	  
+	  breeding_type_text <- if (length(breeding_type_values) == 0) {
+		"Unknown"
+	  } else {
+		breeding_type_values
+	  }
+	  
+	  # --------------------------------------------------
+	  # Create plot
+	  # --------------------------------------------------
+	  
+	  p <- ggplot2::ggplot(
+		dat,
+		ggplot2::aes(x = date, y = prob_inc_rf)
+	  ) +
+		
+		# 95% confidence interval
+		ggplot2::geom_ribbon(
+		  data = ribbon_data,
+		  ggplot2::aes(x = date, ymin = lower, ymax = upper),
+		  inherit.aes = FALSE,
+		  fill = "grey50",
+		  alpha = 0.25
+		) +
+		
+		# Confidence-weighted GAM smooth
+		ggplot2::geom_line(
+		  data = prediction_grid,
+		  ggplot2::aes(x = date, y = prob),
+		  inherit.aes = FALSE,
+		  colour = "black",
+		  linewidth = 0.8
+		) +
+		
+		# Original RF predictions, coloured by score
+		ggplot2::geom_point(
+		  ggplot2::aes(colour = score),
+		  size = 2,
+		  na.rm = TRUE
+		) +
+		
+		# Threshold at probability = laying_treshold
+		ggplot2::geom_hline(
+		  yintercept = laying_threshold,
+		  colour = "grey30",
+		  linetype = "dashed",
+		  linewidth = 0.7
+		) +
+		
+		# Threshold at probability = hatching_threshold
+		ggplot2::geom_hline(
+		  yintercept = hatching_threshold,
+		  colour = "grey30",
+		  linetype = "dashed",
+		  linewidth = 0.7
+		) +
+		
+		# Predicted laying date
+		{
+		  if (!is.na(laying_date)) {
+			ggplot2::geom_vline(
+			  xintercept = as.numeric(laying_date),
+			  colour = "firebrick",
+			  linetype = "dashed",
+			  linewidth = 0.8
+			)
+		  }
+		} +
+		
+		# Predicted hatching date: independent of laying date
+		{
+		  if (!is.na(hatching_date)) {
+			ggplot2::geom_vline(
+			  xintercept = as.numeric(hatching_date),
+			  colour = "orange",
+			  linetype = "dashed",
+			  linewidth = 0.8
+			)
+		  }
+		} +
+		
+		# Line legend in the top-right corner
+		ggplot2::annotate(
+		  "text",
+		  x = Inf,
+		  y = Inf,
+		  label = "Laying date",
+		  colour = "firebrick",
+		  hjust = 1.05,
+		  vjust = 1.5,
+		  size = 3.5
+		) +
+		ggplot2::annotate(
+		  "text",
+		  x = Inf,
+		  y = Inf,
+		  label = "Hatching date",
+		  colour = "orange",
+		  hjust = 1.05,
+		  vjust = 2.8,
+		  size = 3.5
+		) +
+		
+		ggplot2::scale_colour_gradient(
+		  low = "lightblue",
+		  high = "darkblue",
+		  name = "Prediction score",
+		  na.value = "grey70"
+		) +
+		
+		ggplot2::scale_x_date(
+		  date_breaks = "1 month",
+		  date_labels = "%d-%m"
+		) +
+		
+		ggplot2::coord_cartesian(
+		  xlim = as.Date(c(
+			paste0(year_i, "-02-15"),
+			paste0(year_i, "-05-30")
+		  ))
+		) +
+		
+		ggplot2::scale_y_continuous(
+		  breaks = c(0, laying_threshold, hatching_threshold, 1),
+		  limits = c(-0.1, 1.1)
+		) +
+		
+		ggplot2::labs(
+		  title = paste("ID:",as.character(id_i),"| Year:",year_i, "|", breeding_type_text, sep=" "),
+		  x = "Date",
+		  y = "Incubation probability"
+		) +
+		
+		# White background, no gridlines, black border
+		ggplot2::theme_bw() +
+		ggplot2::theme(
+		  panel.background = ggplot2::element_rect(
+			fill = "white",
+			colour = "black",
+			linewidth = 0.8
+		  ),
+		  plot.background = ggplot2::element_rect(
+			fill = "white",
+			colour = NA
+		  ),
+		  plot.title = ggplot2::element_text(size = 10),
+		  panel.grid.major = ggplot2::element_blank(),
+		  panel.grid.minor = ggplot2::element_blank(),
+		  panel.border = ggplot2::element_rect(
+			colour = "black",
+			fill = NA,
+			linewidth = 0.8
+		  )
+		)
+	  
+	  # --------------------------------------------------
+	  # Save plot
+	  # --------------------------------------------------
+	  
+	  ggplot2::ggsave(
+		filename = file.path(
+		  graph_out_dir,
+		  paste0(
+			gsub("[^[:alnum:]_-]", "_", as.character(id_i)),
+			"_", year_i, ".png"
+		  )
+		),
+		plot = p,
+		width = 6,
+		height = 3.5,
+		dpi = 300
+	  )
+	}
+
+  # Create a zip file with the results and provide them to the user
+  
+  files_to_zip <- c(
+    file.path(out_dir, "laying_hatching_predictions_summary_.xlsx"),
+    file.path(out_dir, "laying_hatching_predictions_daily_.xlsx"),
+    file.path(out_dir, "nest_df.csv"),
+	file.path(graph_out_dir)
+  )
+  
+  write_xlsx(summary_df, files_to_zip[1])
+  write_xlsx(df, files_to_zip[2])
+  fwrite(nest_df, files_to_zip[3])
+  
+  zip_path <- appArtifactPath("breeding_date_predictions_results.zip")
+ 
+  zipr(
+    zipfile = zip_path,
+    files = files_to_zip
+  )
+  
+  logger.info(paste0("Bundled ", length(files_to_zip), " output files into: ", zip_path))
+
+  #Warns about skipped individuals
+  if (length(no_acc_ids) > 0) {
+    logger.warn(paste0(
+      length(no_acc_ids),
+      " individual(s) have NO acceleration data at all (do not interpret as 'No Breeding'): ",
+      paste(no_acc_ids, collapse = ", ")
+    ))
+  }
+
+  logger.info("Workflow completed successfully. Converting to move2 object and returning.") 
+  
   if (filterData) {
     ## Filter original database to keep only ID x Years that got predictions
     ## and add predictions to database
